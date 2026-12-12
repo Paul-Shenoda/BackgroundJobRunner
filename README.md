@@ -1,5 +1,7 @@
 # Background Job Runner
 
+> **Live demo paused.** See [Redeploy](#redeploy).
+
 A background job runner: submit a job, get a handle back immediately, work runs in a concurrency-limited pool, state survives restarts, lifecycle events stream live to clients.
 
 ## Overview
@@ -559,7 +561,7 @@ Container Apps' ingress targets port 8000.
 | Resource group | `rg-job-runner` | `eastus` |
 | Postgres flexible server | `jobrunner-pg-c1ae5c` | Burstable B1ms, Postgres 16, `canadacentral` (the subscription's `eastus` quota rejected this resource type — see below) |
 | Database | `jobrunner` | schema applied by hand from `sql/schema.sql`, then seeded via `scripts/seed.py` |
-| Container registry | `tradingbotregistry9212.azurecr.io` | pre-existing registry, reused rather than creating a second one |
+| Container registry | `ghcr.io/paul-shenoda/job-runner` | GitHub Container Registry, private package (last deployed tag: `ae064e2`) |
 | Container Apps environment | `job-runner-env` | `eastus` |
 | Container App | `job-runner-app` | `min-replicas 0, max-replicas 1` (scales to zero between visits), external ingress, target port 8000 |
 
@@ -575,13 +577,43 @@ Container Apps' ingress targets port 8000.
 | `MAX_ATTEMPTS` | `3` |
 | `LOG_LEVEL` | `INFO` |
 
+### Redeploy
+
+The Container App `job-runner-app` and its environment still exist, with the revision deactivated. The Postgres server was deleted. Its last data is a `pg_dump -Fc` file kept outside this repo (`jobrunner-pg-2026-12-12.dump`). Without it, apply `sql/schema.sql` and run `python -m scripts.seed`.
+
+```
+# 1. Postgres: create the server and allow pgcrypto (step 2 of "Deploying" below)
+az postgres flexible-server create -g rg-job-runner -n <server-name> \
+  --location canadacentral --admin-user <user> --admin-password <pass> \
+  --sku-name Standard_B1ms --tier Burstable --storage-size 32 --version 16 \
+  --public-access 0.0.0.0
+az postgres flexible-server parameter set -g rg-job-runner -s <server-name> \
+  --name azure.extensions --value PGCRYPTO
+az postgres flexible-server db create -g rg-job-runner -s <server-name> -d jobrunner
+
+# 2. Load the data: open the firewall to your IP, restore, close it again
+az postgres flexible-server firewall-rule create -g rg-job-runner -s <server-name> \
+  -n tmp-restore --start-ip-address <your-ip>
+pg_restore --no-owner -d "<dsn>" jobrunner-pg-2026-12-12.dump
+az postgres flexible-server firewall-rule delete -g rg-job-runner -s <server-name> -n tmp-restore --yes
+
+# 3. Point the app at the new database and the GHCR image, then bring it back
+az containerapp secret set -g rg-job-runner -n job-runner-app --secrets database-url=<dsn>
+az containerapp registry set -g rg-job-runner -n job-runner-app --server ghcr.io \
+  --username <github-user> --password <PAT with read:packages>
+az containerapp update -g rg-job-runner -n job-runner-app \
+  --image ghcr.io/paul-shenoda/job-runner:ae064e2 --min-replicas 0 --max-replicas 1
+```
+
+`az containerapp update` creates a new active revision, and the URL is the same as before. If the Container App or its environment has been deleted, follow "Deploying (reproducing this from scratch)" below.
+
 ### Deploying (reproducing this from scratch)
 
 ```
 # 1. build & push
-docker build -t tradingbotregistry9212.azurecr.io/job-runner:<tag> .
-az acr login -n tradingbotregistry9212
-docker push tradingbotregistry9212.azurecr.io/job-runner:<tag>
+docker build -t ghcr.io/paul-shenoda/job-runner:<tag> .
+gh auth token | docker login ghcr.io -u <github-user> --password-stdin   # token needs write:packages
+docker push ghcr.io/paul-shenoda/job-runner:<tag>
 
 # 2. Postgres (one-time)
 az group create -n rg-job-runner -l eastus
@@ -603,10 +635,10 @@ az postgres flexible-server parameter set -g rg-job-runner -s <server-name> \
 az containerapp env create -g rg-job-runner -n job-runner-env --location eastus
 az containerapp create -g rg-job-runner -n job-runner-app \
   --environment job-runner-env \
-  --image tradingbotregistry9212.azurecr.io/job-runner:<tag> \
+  --image ghcr.io/paul-shenoda/job-runner:<tag> \
   --target-port 8000 --ingress external \
-  --registry-server tradingbotregistry9212.azurecr.io \
-  --registry-username <acr-user> --registry-password <acr-pass> \
+  --registry-server ghcr.io \
+  --registry-username <github-user> --registry-password <PAT with read:packages> \
   --min-replicas 0 --max-replicas 1 \
   --secrets database-url=<dsn> \
   --env-vars DATABASE_URL=secretref:database-url CONCURRENCY_LIMIT=2 \
